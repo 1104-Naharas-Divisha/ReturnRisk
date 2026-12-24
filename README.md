@@ -1,30 +1,10 @@
 # ReturnRisk
 
-ReturnRisk helps shoppers check whether they can return an item. It looks up the retailer’s official policy, asks for missing details such as the delivery date or item condition, and links to the policy behind its assessment. You can also try a different return date and switch back to your original purchase.
-
-## Tools
-
-| Tool | Version used | Role |
-| --- | --- | --- |
-| Python | 3.12 | Conversation logic, policy checks, and deadline calculations |
-| Streamlit | 1.67.0 | Chat interface |
-| Google Gen AI SDK | 2.34.0 | Interprets messages and extracts policy rules using Gemini |
-| Brave Search API | Web Search API v1 | Finds candidate policy pages |
-| Requests | 2.34.2 | Calls Brave and downloads retailer pages |
-| Beautiful Soup | 4.15.0 | Extracts readable text from HTML |
-| Pydantic | 2.13.4 | Validates purchase details and model output |
-| tldextract | 5.4.0 | Checks whether pages belong to the retailer’s domain |
-| python-dotenv | 1.2.2 | Loads local API keys |
-| urllib3 | 2.8.0 | Supports the HTTP connection adapter through Requests |
-| tzdata | 2026.5 | Provides timezone data on Windows |
-
-`requirements.txt` lists the supported dependency ranges. Development checks use pytest 9.2.0 and Streamlit’s AppTest.
+ReturnRisk checks a proposed return against retailer policy pages, shows the supporting quotations and asks for details that could change the outcome. The Streamlit interface supports follow-ups, hypothetical dates and comparisons across up to three retailers.
 
 ## Run locally
 
-Install Python 3.12 and have an internet connection. Get a [Gemini API key](https://aistudio.google.com/apikey) and a [Brave Search API key](https://api-dashboard.search.brave.com/).
-
-Open the project folder in VS Code and run these commands in the PowerShell terminal.
+Use Python 3.12, Docker Desktop with Compose, a [Gemini API key](https://aistudio.google.com/apikey) and a [Brave Search API key](https://api-dashboard.search.brave.com/). From the project folder in PowerShell, run the following commands.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -32,32 +12,54 @@ py -3.12 -m venv .venv
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Open `.env` in VS Code and fill in `GEMINI_API_KEY` and `BRAVE_API_KEY`. The example file sets `GEMINI_MODEL` to `gemini-3.5-flash-lite`. Keep `.env` local and commit only `.env.example`.
+In `.env`, set `GEMINI_API_KEY`, `BRAVE_API_KEY` and a random alphanumeric `POSTGRES_PASSWORD`. The database URL uses that password automatically. Keep the file private. Start the services before launching the app.
 
 ```powershell
+docker compose up -d --wait
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-Open `http://localhost:8501` in your browser. Press `Ctrl+C` in the terminal to stop the app.
+Open [localhost:8501](http://localhost:8501). To stop, press Ctrl+C and run `docker compose down`. On macOS or Linux, use `python3.12` to create the environment and `.venv/bin/python` for the other Python commands.
 
-## Try it
+The bundled services bind to localhost. For existing services, set `DATABASE_URL` and `REDIS_URL` instead. Use a dedicated PostgreSQL database with pgvector available and permission to create the extension and tables. Configure a dedicated Redis server with a positive memory limit and `allkeys-lfu`. Without these services, leave both URLs blank for session-only operation. Gemini and Brave are still needed for live research.
 
-> I bought Olay face cream from an Ulta store on October 1, 2026. It is gently used, I have the receipt, and I have all the original components. Can I return it on October 20, 2026?
+## Try a conversation
 
-Then ask, “What if I return it on November 15, 2026?” Expand **Official policy quotation** to see how the policy distinguishes a refund from merchandise credit.
+> I bought an unused lamp directly from Target online in the US on October 1, 2026. It arrived October 5, 2026. I have the receipt and original packaging. Can I return it on October 20, 2026?
 
-## Project files
+- What if I return it on November 10, 2026?
+- Back to my actual purchase
+- Compare this lamp at Target and Walmart under the same conditions.
 
-| File | Purpose |
-| --- | --- |
-| `app.py` | Runs the Streamlit interface and stores chat state. |
-| `chatbot.py` | Interprets messages, updates purchase details, and formats replies. |
-| `engine.py` | Searches and fetches policy pages, checks extracted rules against the source text, and evaluates eligibility. |
-| `.env.example` | Shows the configuration fields to fill in locally. |
-| `requirements.txt` | Lists the packages needed to run the app. |
+## How it works
 
-The app uses official pages retrieved during research as its document source. It can reuse recently retrieved evidence within the session. **Refresh Policy** requests a fresh lookup. If a source is blocked or a rule cannot be confirmed, the app reports the uncertainty.
+- **Research** — In `engine.py`, Gemini selects a candidate retailer domain and requests searches or page fetches. Python restricts the agent to supplied candidates on that domain. Beautiful Soup extracts policy sections. An incomplete audit can trigger one additional round of research. Brave retries temporary failures up to three times with jittered delays capped at eight seconds.
+- **Eligibility** — Pydantic validates the extracted rules. Python checks source quotations, timing clauses, requirement values and explicit exceptions. Gemini audits the result against the pages and gets one correction attempt if verification fails. Python verifies the final rules and calculates the deadline. Unsupported interpretations, unresolved conflicts and business-day calendars can leave the answer uncertain.
+- **Memory** — `memory.py` uses LangMem tools with PostgreSQL and pgvector. A local 512-dimensional word-hashing function ranks earlier purchases by overlapping terms. Gemini can select a returned purchase when the shopper refers to it. Corrections update that purchase. What-if scenarios and retailer comparisons stay in the session. Each new conversation has an isolated namespace. Previously saved rows remain in the database and are inaccessible to the new conversation.
+- **Caching** — `cache.py` shares complete audited policies in Redis for 1,200 seconds by default. The key includes the retailer, seller, product context, model and schema version. Dates are excluded so Python can recalculate each outcome. **Refresh Policy** bypasses cached research. In `chatbot.py`, simple date replies, recognized answers to pending questions and some scenario changes skip Gemini intent parsing.
 
-## License
+The app sends purchase context to Gemini and search queries to Brave. Avoid including payment details or personal identifiers. The search defaults to English and the US. Retailer identity relies on model selection and review. A blocked page, a policy change or ambiguous wording may prevent a reliable answer. Retailers make the final decision.
 
-ReturnRisk is available under the [MIT License](LICENSE).
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+The default suite uses scripted external responses and skips two service tests. To include them, use disposable local services with the Compose settings. The tests create tables and write sample purchases and cache entries.
+
+```powershell
+.\.venv\Scripts\python.exe -c "from dotenv import dotenv_values; import os, pytest; cfg=dotenv_values('.env'); os.environ.update(TEST_DATABASE_URL=cfg['DATABASE_URL'], TEST_REDIS_URL=cfg['REDIS_URL']); raise SystemExit(pytest.main(['-q']))"
+```
+
+## Measure latency
+
+```powershell
+.\.venv\Scripts\python.exe benchmark.py --runs 5
+```
+
+This makes live, potentially billable calls. Each run starts a fresh conversation with the same three messages. The script prints elapsed time, outcome and policy cache hits for every turn, plus median latency and the number of completed decisions per turn. A shared Redis cache can remain warm across runs.
+
+For a before-and-after comparison, copy the same benchmark script into the original project and run it with identical model, request pacing, test messages and run count. Compare equivalent outcomes and report cache conditions. The script contains no preset latency results.
+
+[MIT License](LICENSE)
