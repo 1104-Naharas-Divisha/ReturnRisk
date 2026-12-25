@@ -10,6 +10,7 @@ from engine import (
     Model,
     Purchase,
     ServiceError,
+    applicability,
     assess,
     norm,
     product_label,
@@ -30,7 +31,7 @@ class PurchaseChanges(Purchase):
 
 
 class Intent(Model):
-    kind: Literal['purchase', 'general', 'hypothetical', 'compare', 'actual', 'casual']
+    kind: Literal['purchase', 'general', 'hypothetical', 'compare', 'actual', 'recap', 'casual']
     details: PurchaseChanges = Field(default_factory=PurchaseChanges)
     clear_fields: list[str] = Field(default_factory=list, max_length=16)
     dates: list[DateValue] = Field(default_factory=list, max_length=3)
@@ -51,7 +52,7 @@ QUESTIONS = {
     'seller': 'Who sold it: the retailer directly or a marketplace seller?',
     'platform': 'Which shopping platform did you use?',
     'condition': 'Is it unused, gently used, used, or damaged?',
-    'packaging': 'Is the packaging factory-sealed, opened, or missing?',
+    'packaging': 'Is the item still unopened, or has the packaging been opened?',
     'proof': 'What proof of purchase can you provide?',
     'size_inches': 'What is the screen size in inches?',
     'country': 'In which country did you purchase it?',
@@ -60,10 +61,17 @@ INTENT_PROMPT = """Read the latest message using the purchase state and pending 
 Only put explicit changes in details. Leave unknown facts null. Do not infer receipt from purchase,
 seller from retailer, or usage from opened packaging. When the user explicitly says bought
 directly from the retailer, seller is that retailer. Normalize store/in-store to channel='in-store'. Keep condition and packaging separate.
+Use condition='unused' for unused items. 'Original packaging' alone means packaging='original',
+never 'unopened' unless explicitly confirmed. For direct online purchases set channel='online'.
+Keep the retailer as the store name without a domain suffix.
 Use a short category path, most specific type first, such as televisions, consumer electronics.
 Set same_conditions=true when the user explicitly corrects the product type for the same transaction.
 Use hypothetical for 'what if', compare for retailer comparisons, actual to return to the actual
 purchase, general for policy information, casual for small talk, and purchase for other updates.
+Use recap when asked to describe the original purchase or what the shopper bought.
+A hypothetical change to a marketplace seller keeps the retailer and changes seller to
+'third-party seller' unless a seller or program is named. Keep other facts unchanged.
+If answering a seller question, put the seller or program in seller, not retailer.
 A standalone question about a different product is a new_purchase: do not copy the previous retailer, dates or condition. A correction to the same transaction is not a new purchase.
 A retailer correction is purchase, not hypothetical. Set new_purchase for a different transaction.
 A brief reply can answer the pending field. Put ALL dates in dates, never in details. Use an absolute
@@ -186,16 +194,36 @@ def update_purchase(state, intent, reference):
     return purchase
 
 
+def purchase_summary(purchase):
+    if not purchase.product and not purchase.retailer:
+        return make_reply('I have no purchase recorded in this conversation yet.')
+    facts = [
+        ('Item', purchase.product), ('Retailer', purchase.retailer),
+        ('Seller', purchase.seller), ('Channel', purchase.channel),
+        ('Condition', purchase.condition), ('Packaging', purchase.packaging),
+        ('Proof of purchase', purchase.proof),
+    ]
+    for label, value in [('Purchased', purchase.purchase_date), ('Received', purchase.receipt_date),
+                         ('Planned return', purchase.return_date)]:
+        if value:
+            facts.append((label, f'{value:%B} {value.day}, {value.year}'))
+    lines = [f'- **{label}** — {value}' for label, value in facts if value]
+    return make_reply('**Your original purchase**\n\n' + '\n'.join(lines), retailer=purchase.retailer)
+
+
 def format_reply(purchase, bundle, result):
     text = f'**{result.status}** — {result.reason}'
     if result.deadline:
         text += f' Calculated deadline: **{result.deadline:%B %d, %Y}**.'
     if result.missing:
-        text += '\n\n' + QUESTIONS.get(result.missing, f'Please clarify {result.missing}.')
+        if result.missing == 'seller' and purchase.seller and norm(purchase.seller) != norm(purchase.retailer):
+            text += '\n\nWhich seller or partner program is listed on the order?'
+        else:
+            text += '\n\n' + QUESTIONS.get(result.missing, f'Please clarify {result.missing}.')
     pages = {page.id: page for page in bundle.pages}
     rules = [rule for rule in bundle.policy.rules if rule.id in result.rule_ids]
-    if not rules:
-        rules = bundle.policy.rules[:4]
+    if not rules and result.missing != 'seller':
+        rules = [r for r in bundle.policy.rules if applicability(r, purchase) == 'matched'][:4]
     sources = []
     for rule in rules:
         if rule.source not in pages:
@@ -246,8 +274,7 @@ def compare_retailers(state, engine, purchase, retailers, reference):
         )
         for field in ('sources', 'notes', 'diagnostics'):
             reply[field].extend(part[field])
-        state['hypothetical'] = scenario
-    state['pending'] = None
+    reply['notes'] = list(dict.fromkeys(reply['notes']))
     return reply
 
 
@@ -269,17 +296,46 @@ def local_intent(message, state, reference):
         return Intent(kind='casual', casual_reply="You're welcome!")
     if text in {'back to my actual purchase', 'back to my original purchase', 'my actual purchase'}:
         return Intent(kind='actual')
+    if re.fullmatch(
+        r'what (?:was|is) my (?:original|actual) purchase|what did i (?:originally )?(?:buy|purchase)'
+        r'|(?:show|remind) me (?:of )?my (?:original|actual) purchase', text
+    ):
+        return Intent(kind='recap')
+    if state[state['active']].product:
+        if re.fullmatch(
+            r'what if (?:i (?:bought|purchased) (?:it|this) from|it (?:was|is) sold by) '
+            r'(?:a |an )?(?:third party(?: seller)?|marketplace seller)(?: instead)?', text
+        ):
+            return Intent(kind='hypothetical', details=PurchaseChanges(seller='third-party seller'))
+        if re.fullmatch(
+            r'what if i opened (?:the |its )?(?:packaging|box|package) '
+            r'but (?:i )?(?:never used|didn t use|did not use) it', text
+        ):
+            return Intent(kind='hypothetical', details=PurchaseChanges(packaging='opened', condition='unused'))
     pending = state['pending']
     if pending in {'purchase_date', 'receipt_date', 'return_date'}:
-        parsed = parse_date(message, reference)
+        date_text = message.strip()
+        if pending == 'purchase_date':
+            date_text = re.sub(
+                r'^(?:i\s+)?(?:bought|brought|purchased)\s+(?:(?:it|this|the item)\s+)?(?:on\s+)?',
+                '', date_text, flags=re.IGNORECASE,
+            )
+        parsed = parse_date(date_text, reference)
         if parsed:
             return Intent(kind='purchase', dates=[DateValue(field=pending, absolute=parsed)])
     options = {
         'condition': {'unused', 'gently used', 'used', 'damaged'},
-        'packaging': {'factory sealed', 'opened', 'missing'},
+        'packaging': {'factory sealed', 'sealed', 'opened', 'unopened', 'missing'},
         'channel': {'online', 'in store'},
         'proof': {'receipt', 'original receipt', 'proof of purchase'},
     }
+    if pending == 'packaging' and text in {
+        'still unopened',
+        'it is unopened',
+        'it s unopened',
+        'yes unopened',
+    }:
+        text = 'unopened'
     if text in options.get(pending, set()):
         return Intent(kind='purchase', details=PurchaseChanges(**{pending: text}))
     match = re.fullmatch(
@@ -289,6 +345,23 @@ def local_intent(message, state, reference):
         parsed = parse_date(match[1], reference)
         if parsed:
             return Intent(kind='hypothetical', dates=[DateValue(field='return_date', absolute=parsed)])
+
+
+def preserve_explicit_facts(message, details):
+    """Keep explicit statements about the purchase even if the intent parser omitted them."""
+    text = norm(message)
+    if re.search(r'\b(?:bought|purchased) (?:an? |the )?unused\b', text):
+        details.condition = 'unused'
+    if 'original packaging' in text and not re.search(
+        r'\b(?:open|opened|unopened|sealed|missing)\b', text
+    ):
+        details.packaging = 'original'
+    if details.retailer:
+        name = norm(details.retailer).removesuffix(' com')
+        if f'directly from {name} online' in text:
+            details.retailer = re.sub(r'\.com$', '', details.retailer, flags=re.IGNORECASE)
+            details.seller = details.retailer
+            details.channel = 'online'
 
 
 def answer_message(message, state, engine, reference):
@@ -309,6 +382,8 @@ def answer_message(message, state, engine, reference):
             'history': [{'role': h['role'], 'text': h['text']} for h in state['history'][-6:]],
         }
         intent = engine.llm.ask(INTENT_PROMPT, data, Intent)
+        if intent.kind == 'purchase':
+            preserve_explicit_facts(message, intent.details)
         if intent.prior_purchase is not None and not intent.new_purchase and intent.kind != 'casual':
             if intent.prior_purchase >= len(prior):
                 return make_reply(
@@ -322,6 +397,19 @@ def answer_message(message, state, engine, reference):
             state['pending'] = None
     if intent.kind == 'casual':
         return make_reply(intent.casual_reply or "You're welcome.")
+    if intent.kind == 'recap':
+        if state['active'] != 'actual':
+            state.update(active='actual', pending=None, date_problem=None, last_general=False)
+        return purchase_summary(state['actual'])
+    if intent.kind == 'compare':
+        # Each comparison is a preview. Keep the active purchase and pending question intact.
+        preview = state.copy()
+        purchase = update_purchase(preview, intent, reference)
+        if preview['date_problem']:
+            return make_reply('Please include the full dates in your comparison request.')
+        if not intent.retailers:
+            return make_reply('Which retailers would you like to compare?')
+        return compare_retailers(preview, engine, purchase, intent.retailers, reference)
     previous = state['actual']
     previous_id = state['purchase_id']
     purchase = update_purchase(state, intent, reference)
@@ -331,8 +419,6 @@ def answer_message(message, state, engine, reference):
         field = state['date_problem']
         state['pending'] = field
         return make_reply('I need a clear starting event or date. ' + QUESTIONS[field])
-    if intent.kind == 'compare' and intent.retailers:
-        return compare_retailers(state, engine, purchase, intent.retailers, reference)
     return evaluate_purchase(state, engine, purchase, reference, general=intent.kind == 'general')
 
 
